@@ -3,3 +3,4 @@ gunicorn
 qrcode[pil]
 requests
 python-dotenv
+psycopg2-binary

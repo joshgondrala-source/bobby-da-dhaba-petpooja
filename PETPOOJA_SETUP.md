@@ -19,7 +19,7 @@ directions**, not request/pull-based:
 - `category_map.json` — maps PetPooja's raw `category_id`s to our existing
   UI category keys (`veg_soups`, `veg_starters`, etc.).
 - `/petpooja/push-menu` — inbound webhook PetPooja calls on menu changes;
-  caches items in the `petpooja_items` SQLite table.
+  caches items in the `petpooja_items` PostgreSQL table.
 - `/petpooja/callback` — inbound webhook PetPooja calls with order/kitchen
   status updates; matched back to our KOT via `client_order_id`.
 - `/admin/menu-status` — read-only report of the last menu push received and
@@ -96,9 +96,8 @@ being left open — set a real token before deploying.
 - [ ] `FLASK_DEBUG=0` — never leave debug mode on in production
 - [ ] `ADMIN_TOKEN` — set to a real random value, keep it secret
 - [ ] `PUBLIC_BASE_URL` — real public HTTPS URL, so PetPooja's callback can reach you
-- [ ] Run with a single worker (`Procfile` already pins `--workers 1`) —
-  SQLite assumes a single process; scaling workers can cause
-  "database is locked" errors
+- [ ] `DATABASE_URL` — points at a real PostgreSQL instance (e.g. Azure
+  Database for PostgreSQL), not a local/throwaway database
 - [ ] Real PetPooja credentials (`PETPOOJA_APP_KEY/SECRET/ACCESS_TOKEN/REST_ID`)
 - [ ] Give PetPooja your `/petpooja/push-menu` URL and confirm your `callback_url`
       is being hit correctly in their sandbox before going live

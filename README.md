@@ -1,7 +1,7 @@
 # 🍲 Bobby Da Dhaba — QR Ordering, pushed straight into PetPooja
 
 A QR-based, **customer-only** ordering web app built for **Bobby Da Dhaba** (Madhapur), using
-**Python, Flask, SQLite, HTML, CSS and JavaScript**.
+**Python, Flask, PostgreSQL, HTML, CSS and JavaScript**.
 
 Customers scan one shared QR code at the restaurant, choose Dine In or Takeaway, order from the
 menu, and their order is **pushed directly into PetPooja** — the same POS the restaurant already
@@ -38,7 +38,7 @@ one printer. Order status shown to the customer is intentionally simple: *sent t
 
 ## 🛠 Tech stack
 
-- **Backend**: Python, Flask, SQLite
+- **Backend**: Python, Flask, PostgreSQL
 - **Frontend**: Jinja2 templates, HTML/CSS/JS (mobile-first)
 - **POS integration**: PetPooja Partner APIs (menu pull, order push, order status polling)
 - **Deployment**: Render / Azure (gunicorn, single worker)
@@ -58,10 +58,13 @@ bobby-da-dhaba-petpooja/
 ├── Procfile                # gunicorn start command (pinned to 1 worker — see below)
 ├── .env.example            # Template for required environment variables
 ├── PETPOOJA_SETUP.md       # PetPooja integration setup, sync workflow, production checklist
-├── restaurant.db           # SQLite database (tables, cart, KOTs, PetPooja item cache)
 └── templates/               # All customer-facing pages (home, dinein, takeaway, menu, veg/nonveg,
                               # items, cart, orders, bill, order_success, customerinfo)
 ```
+
+Data is stored in **PostgreSQL** (set via the `DATABASE_URL` env var), not in a local file — this
+is required for a reliable Azure App Service deployment, since App Service's local disk isn't
+guaranteed to persist across restarts/scaling.
 
 ---
 

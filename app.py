@@ -2,7 +2,8 @@ from flask import Flask, render_template, request, session, redirect, abort, jso
 from datetime import datetime
 from functools import wraps
 import os
-import sqlite3
+import psycopg2
+import psycopg2.extras
 from urllib.parse import parse_qs, urlparse
 from dotenv import load_dotenv
 
@@ -13,7 +14,20 @@ from menu_sync import normalize_petpooja_menu, build_restaurant_menu, load_categ
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-change-in-production")
-DB_PATH = os.path.join(app.root_path, "restaurant.db")
+
+# PostgreSQL connection string, e.g.
+# postgresql://user:password@host:5432/dbname
+# On Azure, this is the connection string for an Azure Database for
+# PostgreSQL flexible server instance. Required — there is no SQLite
+# fallback, since a local file isn't safe to rely on once this app runs on
+# Azure App Service (its local disk isn't guaranteed to persist/sync across
+# restarts or multiple instances).
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL is not set. Point it at a PostgreSQL connection string, "
+        "e.g. postgresql://user:password@host:5432/dbname"
+    )
 # Set explicitly (rather than relying on the debug= kwarg passed to app.run())
 # so the settlement-poller startup check below sees the right value even
 # though it runs at import time, before app.run() is ever called — this
@@ -53,11 +67,95 @@ def require_admin_token(view_func):
     return wrapped
 
 
+class _PGCursorWrapper:
+    """
+    Wraps a psycopg2 cursor so the rest of this file — originally written
+    against sqlite3 — keeps working unchanged: "?" placeholders are
+    translated to psycopg2's "%s" style, and .lastrowid is populated from a
+    "RETURNING id" clause (psycopg2/Postgres has no native lastrowid).
+    """
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self.lastrowid = None
+
+    def execute(self, sql, params=()):
+        pg_sql = sql.replace("?", "%s")
+        self._cursor.execute(pg_sql, params)
+        if "RETURNING id" in pg_sql.upper():
+            row = self._cursor.fetchone()
+            self.lastrowid = row["id"] if row else None
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        self._cursor.executemany(sql.replace("?", "%s"), seq_of_params)
+        return self
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+
+class _PGConnectionWrapper:
+    """
+    Thin sqlite3.Connection-shaped wrapper around a psycopg2 connection:
+    dict-like rows (via RealDictCursor), "?" placeholders, and the same
+    context-manager contract (commit on success, rollback on exception) —
+    plus closing the connection on exit, since psycopg2 (unlike sqlite3)
+    doesn't do that implicitly and connections aren't reused across requests.
+    """
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        cursor = _PGCursorWrapper(self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor))
+        return cursor.execute(sql, params)
+
+    def executemany(self, sql, seq_of_params):
+        cursor = _PGCursorWrapper(self._conn.cursor())
+        return cursor.executemany(sql, seq_of_params)
+
+    def executescript(self, script):
+        # psycopg2 sends a parameter-free execute() as one simple-query-
+        # protocol request, which (unlike the extended protocol used when
+        # parameters are bound) supports multiple ";"-separated statements —
+        # equivalent to sqlite3's executescript() for our plain DDL.
+        with self._conn.cursor() as cur:
+            cur.execute(script)
+
+    def commit(self):
+        self._conn.commit()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self._conn.commit()
+        else:
+            self._conn.rollback()
+        self._conn.close()
+        return False
+
+
 def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    return _PGConnectionWrapper(psycopg2.connect(DATABASE_URL))
+
+
+def get_existing_columns(conn, table_name):
+    """Postgres equivalent of SQLite's PRAGMA table_info(), used by the
+    migration checks in init_db() below."""
+    rows = conn.execute(
+        "SELECT column_name AS name FROM information_schema.columns WHERE table_name = ?",
+        (table_name,)
+    ).fetchall()
+    return {row["name"] for row in rows}
 
 
 def init_db():
@@ -65,29 +163,29 @@ def init_db():
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS tables (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 table_number INTEGER NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'AVAILABLE' CHECK (status IN ('AVAILABLE', 'OCCUPIED')),
                 occupied_since TEXT,
                 customer_name TEXT,
                 customer_phone TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+                updated_at TEXT NOT NULL DEFAULT TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
             );
 
             CREATE TABLE IF NOT EXISTS table_cart_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 table_id INTEGER NOT NULL,
                 item_name TEXT NOT NULL,
                 unit_price INTEGER NOT NULL,
                 quantity INTEGER NOT NULL,
                 instructions TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                created_at TEXT NOT NULL DEFAULT TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
                 FOREIGN KEY (table_id) REFERENCES tables(id)
             );
 
             CREATE TABLE IF NOT EXISTS kots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 kot_number INTEGER UNIQUE,
                 table_id INTEGER NOT NULL,
                 kot_type TEXT NOT NULL CHECK (kot_type IN ('NEW TABLE', 'RUNNING TABLE')),
@@ -97,12 +195,12 @@ def init_db():
                 kitchen_status TEXT,
                 push_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (push_status IN ('PENDING', 'SENT', 'FAILED', 'CANCELLED')),
                 push_error TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                created_at TEXT NOT NULL DEFAULT TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
                 FOREIGN KEY (table_id) REFERENCES tables(id)
             );
 
             CREATE TABLE IF NOT EXISTS kot_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 kot_id INTEGER NOT NULL,
                 item_name TEXT NOT NULL,
                 unit_price INTEGER NOT NULL,
@@ -124,23 +222,23 @@ def init_db():
                 price REAL NOT NULL,
                 is_veg INTEGER NOT NULL DEFAULT 1,
                 active INTEGER NOT NULL DEFAULT 1,
-                synced_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                synced_at TEXT NOT NULL DEFAULT TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
             );
             """
         )
         conn.execute(
-            "INSERT OR IGNORE INTO counters (name, value) VALUES ('takeaway_token', 0)"
+            "INSERT INTO counters (name, value) VALUES ('takeaway_token', 0) ON CONFLICT (name) DO NOTHING"
         )
 
-        # Migrations for columns added after the original DB file was created —
+        # Migrations for columns added after the original DB was created —
         # CREATE TABLE IF NOT EXISTS above won't add columns to a pre-existing table.
-        existing_table_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tables)")}
+        existing_table_cols = get_existing_columns(conn, "tables")
         if "customer_name" not in existing_table_cols:
             conn.execute("ALTER TABLE tables ADD COLUMN customer_name TEXT")
         if "customer_phone" not in existing_table_cols:
             conn.execute("ALTER TABLE tables ADD COLUMN customer_phone TEXT")
 
-        existing_kot_cols = {row["name"] for row in conn.execute("PRAGMA table_info(kots)")}
+        existing_kot_cols = get_existing_columns(conn, "kots")
         if "petpooja_order_id" not in existing_kot_cols:
             conn.execute("ALTER TABLE kots ADD COLUMN petpooja_order_id TEXT")
         if "client_order_id" not in existing_kot_cols:
@@ -166,7 +264,7 @@ def save_petpooja_items_to_db(normalized_items):
             """
             INSERT INTO petpooja_items
                 (petpooja_item_id, petpooja_category_id, petpooja_category_name, name, price, is_veg, active, synced_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            VALUES (?, ?, ?, ?, ?, ?, ?, TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
             ON CONFLICT(petpooja_item_id) DO UPDATE SET
                 petpooja_category_id = excluded.petpooja_category_id,
                 petpooja_category_name = excluded.petpooja_category_name,
@@ -174,7 +272,7 @@ def save_petpooja_items_to_db(normalized_items):
                 price = excluded.price,
                 is_veg = excluded.is_veg,
                 active = excluded.active,
-                synced_at = CURRENT_TIMESTAMP
+                synced_at = TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
             """,
             [
                 (
@@ -289,7 +387,7 @@ def get_or_create_table_id(table_number):
             return row["id"]
 
         cursor = conn.execute(
-            "INSERT INTO tables (table_number) VALUES (?)",
+            "INSERT INTO tables (table_number) VALUES (?) RETURNING id",
             (table_key,)
         )
         conn.commit()
@@ -318,7 +416,7 @@ def save_table_customer_info(table_id, name, phone):
         conn.execute(
             """
             UPDATE tables
-            SET customer_name = ?, customer_phone = ?, updated_at = CURRENT_TIMESTAMP
+            SET customer_name = ?, customer_phone = ?, updated_at = TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
             WHERE id = ?
             """,
             (name, phone, table_id)
@@ -525,7 +623,7 @@ def settle_and_clear_table(table_id):
             """
             UPDATE tables
             SET status = 'AVAILABLE', occupied_since = NULL, customer_name = NULL, customer_phone = NULL,
-                updated_at = CURRENT_TIMESTAMP
+                updated_at = TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
             WHERE id = ?
             """,
             (table_id,)
@@ -1348,6 +1446,7 @@ def placeorder():
             """
             INSERT INTO kots (kot_number, table_id, kot_type, payment_status)
             VALUES (?, ?, ?, 'UNPAID')
+            RETURNING id
             """,
             (next_kot_number, table_id, kot_type)
         )
@@ -1375,8 +1474,8 @@ def placeorder():
             UPDATE tables
             SET
                 status = 'OCCUPIED',
-                occupied_since = COALESCE(occupied_since, CURRENT_TIMESTAMP),
-                updated_at = CURRENT_TIMESTAMP
+                occupied_since = COALESCE(occupied_since, TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+                updated_at = TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
             WHERE id = ?
             """,
             (table_id,)
@@ -1512,18 +1611,16 @@ def takeaway_start():
             name=name, phone=phone
         )
 
-    # Persisted, atomic counter in SQLite instead of an in-memory global —
+    # Persisted, atomic counter in Postgres instead of an in-memory global —
     # avoids duplicate tokens under concurrent requests or after a restart.
+    # UPDATE ... RETURNING does the read-increment-write in one atomic
+    # statement, so there's no separate SELECT-then-UPDATE race window
+    # (unlike the old SQLite "BEGIN IMMEDIATE" + SELECT + UPDATE approach).
     with get_db_connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT value FROM counters WHERE name = 'takeaway_token'"
+            "UPDATE counters SET value = value + 1 WHERE name = 'takeaway_token' RETURNING value"
         ).fetchone()
-        next_value = row["value"] + 1
-        conn.execute(
-            "UPDATE counters SET value = ? WHERE name = 'takeaway_token'",
-            (next_value,)
-        )
+        next_value = row["value"]
         conn.commit()
 
     token = f"TK{next_value:03d}"
