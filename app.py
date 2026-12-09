@@ -82,7 +82,7 @@ class _PGCursorWrapper:
     def execute(self, sql, params=()):
         pg_sql = sql.replace("?", "%s")
         self._cursor.execute(pg_sql, params)
-        if "RETURNING id" in pg_sql.upper():
+        if "RETURNING ID" in pg_sql.upper():
             row = self._cursor.fetchone()
             self.lastrowid = row["id"] if row else None
         return self
