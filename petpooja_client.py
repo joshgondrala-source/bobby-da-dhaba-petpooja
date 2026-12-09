@@ -1,26 +1,26 @@
 """
-HTTP client for PetPooja's Partner APIs — PetpoojaOnlineOrdering APIs V2.1.0.
+HTTP client for PetPooja's Dine-In Orders API — the flow confirmed directly
+with PetPooja's integration contact (Ajaysinh Solanki, Dec 2025) for Bobby
+Da Dhaba's QR table-ordering use case.
 
-Based on the real API blueprint shared by PetPooja's integrations team
-(Oct 2026), not guesses. Key facts that shaped this client:
+This replaces an earlier client built against the generic "PetpoojaOnlineOrdering
+APIs V2.1.0" family. That generic API has two problems for our use case, both
+confirmed in writing by PetPooja: (1) each save_order call is billed as a
+SEPARATE bill — no way to compile multiple ordering rounds per table into one
+final bill, and (2) it has no settlement/"bill paid" signal at all, only
+kitchen-progress states. The dedicated Dine-In API below solves both:
+  - Every KOT for the same table shares one `parent_order_id`, so PetPooja
+    compiles all of a table's KOTs into a single final bill.
+  - PetPooja confirmed the "Table Close" callback (/close) fires even when
+    the manager settles a bill entirely manually in POS with no API call
+    from us — this is our real "clear the table" signal. We never poll and
+    never call request_bill/bill_settlement ourselves.
 
-  - Menu sync is INBOUND, not outbound: PetPooja calls a "Push Menu" webhook
-    on OUR server whenever the restaurant's menu changes in PetPooja. There
-    is no "fetch menu" endpoint for us to call (the old Fetch Menu API is
-    deprecated). See /petpooja/push-menu in app.py.
-
-  - There is NO "get order status" / polling endpoint. Order status (kitchen
-    state, not payment/settlement) is delivered via a webhook: we must pass
-    a `callback_url` in every Save Order request, and PetPooja POSTs status
-    changes to that URL. See /petpooja/callback in app.py.
-
-  - The only status WE can push back to PetPooja is cancelling a still
-    pending order (status=-1), via the Update Order Status endpoint.
-
-  - There is no documented "bill settled/paid" signal at all in this API —
-    only kitchen states (accepted/dispatched/food ready/delivered/cancelled).
-    This must still be confirmed with PetPooja directly (see
-    PETPOOJA_SETUP.md's "Open question for PetPooja" section).
+Exact field names below come from PetPooja's "Generic Dine-in API (New
+Flow)" PDF. Sandbox base URL/credentials are pending (gated on confirming
+the ₹4,500+GST/outlet/year integration fee) — until the PETPOOJA_* env vars
+below are set, is_configured() returns False and orders are simply recorded
+as PENDING locally instead of calling out.
 """
 
 import os
@@ -33,103 +33,60 @@ class PetPoojaError(Exception):
 
 class PetPoojaClient:
     def __init__(self):
+        # Auth/identity fields — shared across PetPooja's partner APIs.
         self.app_key = os.environ.get("PETPOOJA_APP_KEY")
         self.app_secret = os.environ.get("PETPOOJA_APP_SECRET")
         self.access_token = os.environ.get("PETPOOJA_ACCESS_TOKEN")
         self.rest_id = os.environ.get("PETPOOJA_REST_ID")
+        # outlet_id/platform_id/platform_name are required top-level fields
+        # in the Dine-In save_order payload (per the PDF) — PetPooja issues
+        # these during onboarding, separate from rest_id.
+        self.outlet_id = os.environ.get("PETPOOJA_OUTLET_ID")
+        self.platform_id = os.environ.get("PETPOOJA_PLATFORM_ID", "")
+        self.platform_name = os.environ.get("PETPOOJA_PLATFORM_NAME", "Bobby Da Dhaba QR Ordering")
 
-        # Real dev/sandbox URLs from PetPooja's V2.1.0 API docs. Production
-        # URLs are shared separately per-partner once onboarding completes —
-        # override via env vars at that point, no code change needed.
+        # Save-KOT endpoint — confirmed URL from the Dine-In API PDF. Can be
+        # overridden via env var once sandbox/production URLs are shared.
         self.save_order_url = os.environ.get(
-            "PETPOOJA_SAVE_ORDER_URL",
-            "https://47pfzh5sf2.execute-api.ap-southeast-1.amazonaws.com/V1/save_order",
-        )
-        self.update_order_status_url = os.environ.get(
-            "PETPOOJA_ORDER_STATUS_URL",
-            "https://qle1yy2ydc.execute-api.ap-southeast-1.amazonaws.com/V1/update_order_status",
+            "PETPOOJA_SAVE_ORDER_URL", "https://ordgendineincb.petpooja.com/save_order/"
         )
 
     def is_configured(self):
-        return bool(self.app_key and self.app_secret and self.access_token and self.rest_id)
+        return bool(self.app_key and self.app_secret and self.access_token and self.rest_id and self.outlet_id)
 
-    def _auth_fields(self):
+    def _auth_headers(self):
+        # PLACEHOLDER — exact auth mechanism (headers vs body fields) wasn't
+        # in the PDF excerpt we have; sandbox credentials will confirm this.
         return {
             "app_key": self.app_key,
             "app_secret": self.app_secret,
             "access_token": self.access_token,
         }
 
-    def push_order(self, orderinfo, udid="", device_type="Web", timeout=15):
+    def save_kot(self, kot_payload, timeout=15):
         """
-        Calls PetPooja's Save Order endpoint.
-
-        `orderinfo` must already be shaped like the real API's "orderinfo"
-        object: {"OrderInfo": {"Restaurant": {...}}, "Customer": {...},
-        "Order": {...}, "OrderItem": {...}, "Tax": {...}, "Discount": {...}}
-        — see app.py's build_petpooja_order_payload().
-
-        Returns the parsed JSON response. Raises PetPoojaError on network
-        failure or when PetPooja reports success != "1" (e.g. validation
-        errors like a missing orderID or item name).
+        Pushes one ordering round (KOT) for a table to PetPooja via save_order.
+        `kot_payload` must already be built by app.build_dinein_kot_payload().
+        Returns the raw JSON response, expected to include at least
+        `order_id` (becomes this table's parent_order_id if it's the first
+        KOT of the session) and `acceptance_mode` ("AUTO" or "MANUAL").
         """
         if not self.is_configured():
             raise PetPoojaError(
                 "PetPooja credentials are not set. Configure PETPOOJA_APP_KEY, "
-                "PETPOOJA_APP_SECRET, PETPOOJA_ACCESS_TOKEN and PETPOOJA_REST_ID."
+                "PETPOOJA_APP_SECRET, PETPOOJA_ACCESS_TOKEN, PETPOOJA_REST_ID "
+                "and PETPOOJA_OUTLET_ID."
             )
 
-        payload = {
-            **self._auth_fields(),
-            "orderinfo": orderinfo,
-            "udid": udid,
-            "device_type": device_type,
-        }
-
         try:
-            response = requests.post(self.save_order_url, json=payload, timeout=timeout)
-            response.raise_for_status()
-        except requests.RequestException as exc:
-            raise PetPoojaError(f"Failed to push order to PetPooja: {exc}") from exc
-
-        data = response.json()
-
-        if str(data.get("success")) != "1":
-            errors = data.get("validation_errors")
-            message = data.get("message", "PetPooja rejected the order")
-            raise PetPoojaError(f"{message} ({errors})" if errors else message)
-
-        return data
-
-    def cancel_order(self, client_order_id, cancel_reason, petpooja_order_id="", timeout=15):
-        """
-        Calls PetPooja's Update Order Status endpoint. This is the ONLY
-        status-changing call available to us, and it only supports
-        cancelling a still-pending order (status=-1) — there is no generic
-        "set status" endpoint.
-        """
-        if not self.is_configured():
-            raise PetPoojaError(
-                "PetPooja credentials are not set. Configure PETPOOJA_APP_KEY, "
-                "PETPOOJA_APP_SECRET, PETPOOJA_ACCESS_TOKEN and PETPOOJA_REST_ID."
+            response = requests.post(
+                self.save_order_url,
+                json=kot_payload,
+                headers=self._auth_headers(),
+                timeout=timeout,
             )
-
-        payload = {
-            **self._auth_fields(),
-            "restID": self.rest_id,
-            # "orderID" is PetPooja's own id for the order; it's being
-            # deprecated by them in favour of clientorderID, so we always
-            # send it blank per their docs and rely on clientorderID instead.
-            "orderID": petpooja_order_id or "",
-            "clientorderID": client_order_id,
-            "cancelReason": cancel_reason,
-            "status": "-1",
-        }
-
-        try:
-            response = requests.post(self.update_order_status_url, json=payload, timeout=timeout)
             response.raise_for_status()
         except requests.RequestException as exc:
-            raise PetPoojaError(f"Failed to cancel order in PetPooja: {exc}") from exc
+            raise PetPoojaError(f"Failed to push KOT to PetPooja: {exc}") from exc
 
         return response.json()

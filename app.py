@@ -237,6 +237,12 @@ def init_db():
             conn.execute("ALTER TABLE tables ADD COLUMN customer_name TEXT")
         if "customer_phone" not in existing_table_cols:
             conn.execute("ALTER TABLE tables ADD COLUMN customer_phone TEXT")
+        if "parent_order_id" not in existing_table_cols:
+            # PetPooja's order_id returned for the FIRST KOT of a dine-in
+            # session. Every later KOT for the same table sends this back
+            # as kot_info.kot.parent_order_id so PetPooja compiles all KOTs
+            # into a single final bill instead of separate bills per order.
+            conn.execute("ALTER TABLE tables ADD COLUMN parent_order_id TEXT")
 
         existing_kot_cols = get_existing_columns(conn, "kots")
         if "petpooja_order_id" not in existing_kot_cols:
@@ -605,9 +611,12 @@ def get_table_bill_summary(table_id):
 
 def settle_and_clear_table(table_id):
     """
-    Called once PetPooja reports a table's bill as settled. Marks all of the
-    table's KOTs PAID and resets the table so the next customer who enters
-    this table number gets a clean menu with no leftover orders/bill/customer
+    Called when PetPooja's "Table Close" callback (/close) tells us the
+    manager has finished and settled this table's bill in POS — confirmed by
+    PetPooja to fire even with no request_bill/bill_settlement call from our
+    side (see petpooja_callback_close() below). Marks all of the table's
+    KOTs PAID and resets the table so the next customer who enters this
+    table number gets a clean menu with no leftover orders/bill/customer
     info from the previous guest.
     """
     with get_db_connection() as conn:
@@ -623,7 +632,7 @@ def settle_and_clear_table(table_id):
             """
             UPDATE tables
             SET status = 'AVAILABLE', occupied_since = NULL, customer_name = NULL, customer_phone = NULL,
-                updated_at = TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+                parent_order_id = NULL, updated_at = TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
             WHERE id = ?
             """,
             (table_id,)
@@ -631,71 +640,87 @@ def settle_and_clear_table(table_id):
         conn.commit()
 
 
-# Kitchen-state codes PetPooja sends via the /petpooja/callback webhook (see
-# the Save Order API's "callback_url" field and the "Order Callback" section
-# of PetPooja's real API docs). These describe KITCHEN progress, not
-# payment/settlement — PetPooja's documented API has no "bill paid" signal
-# at all. -1=Cancelled, 1/2/3=Accepted, 4=Dispatched, 5=Food Ready,
-# 10=Delivered.
-PETPOOJA_CANCELLED_STATUS = "-1"
+# --- PetPooja POS callbacks (Dine-In Orders API, confirmed by Ajaysinh
+# Solanki Dec 2025) — PetPooja pushes these to our callback_url (see
+# build_dinein_kot_payload) whenever the POS side changes a KOT/table's
+# status; we never poll. Field names are PLACEHOLDER (sandbox payloads not
+# received yet) — we read a few common key variants defensively, same
+# pattern as menu_sync.py's _first_present(), so a small schema difference
+# doesn't crash the route.
+def _callback_value(payload, keys, default=None):
+    for key in keys:
+        if key in payload and payload[key] not in (None, ""):
+            return payload[key]
+    return default
 
 
-def handle_petpooja_callback(payload):
-    """
-    Processes one PetPooja order-status webhook call (see /petpooja/callback
-    route). Matches on our own `client_order_id` (PetPooja's docs call this
-    field "orderID" in the callback body, but define it as "the client order
-    id" — i.e. the id WE originally sent, not PetPooja's internal numeric
-    order id).
-
-    Only the Cancelled status is acted on automatically (frees the table,
-    since nothing is owed). All other kitchen statuses are just recorded for
-    visibility. There is currently no reliable "bill settled/paid" signal in
-    PetPooja's documented API — see PETPOOJA_SETUP.md for the follow-up
-    question to ask PetPooja, and /admin/settle-table for the manual
-    fallback staff can use until that's answered.
-    """
-    client_order_id = payload.get("orderID")
-    status = str(payload.get("status", "")).strip()
-
-    if not client_order_id:
-        return {"success": "0", "message": "Missing orderID"}, 400
-
+def _find_table_id_by_table_no(table_no):
+    table_key = str(table_no or "").strip()
+    if not table_key:
+        return None
     with get_db_connection() as conn:
-        kot_row = conn.execute(
-            "SELECT id, table_id FROM kots WHERE client_order_id = ?",
-            (client_order_id,)
+        row = conn.execute(
+            "SELECT id FROM tables WHERE table_number = ?", (table_key,)
         ).fetchone()
+    return row["id"] if row else None
 
-        if not kot_row:
-            return {"success": "0", "message": "Unknown orderID"}, 404
 
-        if status == PETPOOJA_CANCELLED_STATUS:
-            conn.execute(
-                """
-                UPDATE kots
-                SET payment_status = 'PAID', push_status = 'CANCELLED', kitchen_status = ?
-                WHERE id = ?
-                """,
-                (status, kot_row["id"])
-            )
-        else:
-            conn.execute(
-                "UPDATE kots SET kitchen_status = ? WHERE id = ?",
-                (status, kot_row["id"])
-            )
-
+def _mark_kot_push_status(petpooja_order_id, push_status, kitchen_status=None, push_error=None):
+    """Updates the local KOT row(s) matching a PetPooja order/parent_order id,
+    looked up by whichever id we stored when the KOT was originally pushed."""
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE kots SET push_status = ?, kitchen_status = ?, push_error = ? WHERE petpooja_order_id = ?",
+            (push_status, kitchen_status, push_error, str(petpooja_order_id)),
+        )
         conn.commit()
 
-        remaining = conn.execute(
-            "SELECT COUNT(*) AS count FROM kots WHERE table_id = ? AND payment_status = 'UNPAID'",
-            (kot_row["table_id"],)
-        ).fetchone()
 
-    if status == PETPOOJA_CANCELLED_STATUS and remaining["count"] == 0:
-        settle_and_clear_table(kot_row["table_id"])
+def handle_petpooja_callback_confirm(payload):
+    """KOT Confirmed from POS — only relevant when save_kot's acceptance_mode
+    was MANUAL; the order is now truly accepted by the kitchen."""
+    order_id = _callback_value(payload, ["order_id", "parent_order_id"])
+    if order_id:
+        _mark_kot_push_status(order_id, "SENT", kitchen_status="ACCEPTED")
+    return {"status": "ok"}
 
-    return {"success": "1"}, 200
+
+def handle_petpooja_callback_reject(payload):
+    """KOT Rejected from POS (e.g. manager rejects a MANUAL-mode order)."""
+    order_id = _callback_value(payload, ["order_id", "parent_order_id"])
+    reason = _callback_value(payload, ["rejection_reason", "reason"], "")
+    if order_id:
+        _mark_kot_push_status(order_id, "FAILED", kitchen_status="REJECTED", push_error=reason)
+    return {"status": "ok"}
+
+
+def handle_petpooja_callback_cancel(payload):
+    """KOT Cancelled from POS (e.g. "Table Moved", item unavailable, etc.)."""
+    order_id = _callback_value(payload, ["order_id", "parent_order_id"])
+    reason = _callback_value(payload, ["rejection_reason", "reason"], "")
+    if order_id:
+        _mark_kot_push_status(order_id, "CANCELLED", kitchen_status="CANCELLED", push_error=reason)
+    return {"status": "ok"}
+
+
+def handle_petpooja_callback_close(payload):
+    """
+    Table Close from POS — fires when the manager settles/closes a table's
+    bill directly in POS (confirmed by PetPooja: this still fires even with
+    no request_bill/bill_settlement call from our side). This is our real
+    "clear the table" signal — replaces the old /admin/settle-table-only
+    manual-fallback-driven approach.
+    """
+    table_no = _callback_value(payload, ["table_no", "TableNo"])
+    table_id = _find_table_id_by_table_no(table_no)
+
+    if table_id:
+        settle_and_clear_table(table_id)
+        print(f"[petpooja-callback] table_no={table_no} closed in POS — cleared locally")
+    else:
+        print(f"[petpooja-callback] /close received for unknown table_no={table_no}: {payload}")
+
+    return {"status": "ok"}
 
 # FALLBACK MENU DATA — used until PetPooja is synced & category_map.json is filled in.
 FALLBACK_MENU = {
@@ -1269,132 +1294,102 @@ def updatecartqty():
     )
 
 
-def build_petpooja_order_payload(table, customer_info, kot_type, client_order_id, table_cart, total):
+def build_dinein_kot_payload(table, customer_info, kot_number, table_cart, parent_order_id):
     """
-    Builds the "orderinfo" object for PetPooja's real Save Order API
-    (PetpoojaOnlineOrdering APIs V2.1.0) — OrderInfo.Restaurant, Customer,
-    Order, OrderItem, Tax, Discount, each wrapped in a "details" key per the
-    real schema. petpooja_client.push_order() wraps this with app_key/
-    app_secret/access_token/udid/device_type.
-
-    order_type codes come from PetPooja's docs ("sc_applicable_on": "H,P,D"):
-    H = Home delivery, P = Pickup/Takeaway, D = Dine-in. This restaurant only
-    ever uses P or D.
+    Builds the save_order payload for PetPooja's Dine-In API — the flow
+    confirmed with PetPooja's integration contact for this project (see
+    petpooja_client.py and PETPOOJA_SETUP.md for the full writeup). Field
+    names come from PetPooja's "Generic Dine-in API (New Flow)" PDF.
+    Item-level `id` is a PLACEHOLDER until our menu items are mapped to real
+    PetPooja item ids (same category_map.json-style mapping used for menu sync).
     """
-    is_takeaway = table.upper().startswith("TK")
-    gst = round(total * 0.05, 2)
-    grand_total = round(total + gst, 2)
     callback_url = f"{PUBLIC_BASE_URL}/petpooja/callback" if PUBLIC_BASE_URL else ""
 
-    order_items = []
-    for item in table_cart:
-        item_total = item["price"] * item["quantity"]
-        item_gst = round(item_total * 0.05, 2)
-        order_items.append({
-            "id": item.get("petpooja_item_id", ""),
+    kot_items = [
+        {
+            "id": item.get("petpooja_item_id", ""),  # PLACEHOLDER — real PetPooja item id once menu items are mapped
             "name": item["name"],
-            "tax_inclusive": False,
-            "gst_liability": "restaurant",
-            "item_tax": [
-                {"id": "", "name": "GST", "tax_percentage": "5", "amount": str(item_gst)}
-            ],
-            "item_discount": "",
-            "price": str(item["price"]),
-            "final_price": str(item_total),
-            "quantity": str(item["quantity"]),
-            "description": item.get("instructions") or "",
-            "variation_name": "",
-            "variation_id": "",
-            "AddonItem": {"details": []},
-        })
+            "quantity": item["quantity"],
+            "special_notes": item.get("instructions") or "",
+            "total_price": item["price"] * item["quantity"],
+        }
+        for item in table_cart
+    ]
 
     return {
-        "OrderInfo": {
-            "Restaurant": {
-                "details": {
-                    "res_name": os.environ.get("PETPOOJA_RES_NAME", ""),
-                    "address": os.environ.get("PETPOOJA_RES_ADDRESS", ""),
-                    "contact_information": os.environ.get("PETPOOJA_RES_CONTACT", ""),
-                    "restID": petpooja_client.rest_id or "",
-                }
-            }
-        },
-        "Customer": {
-            "details": {
-                "email": "",
+        "outlet_id": petpooja_client.outlet_id,
+        "platform_id": petpooja_client.platform_id,
+        "platform_name": petpooja_client.platform_name,
+        "kot_info": {
+            "restaurant": {"rest_id": petpooja_client.rest_id},
+            "customer": {
                 "name": customer_info["name"],
+                "mobile": customer_info["phone"],
                 "address": "",
-                "phone": customer_info["phone"],
-            }
-        },
-        "Order": {
-            "details": {
-                "orderID": client_order_id,
-                "service_charge": "0",
-                "sc_tax_amount": "0",
-                "delivery_charges": "0",
-                "dc_tax_percentage": "0",
-                "dc_tax_amount": "0",
-                "packing_charges": "0",
-                "pc_tax_percentage": "0",
-                "pc_tax_amount": "0",
-                "order_type": "P" if is_takeaway else "D",
-                "advanced_order": "N",
-                "payment_type": "COD",
-                "table_no": "" if is_takeaway else table,
-                "no_of_persons": "0",
-                "discount_total": "0",
-                "tax_total": str(gst),
-                "discount_type": "F",
-                "total": str(grand_total),
-                "description": kot_type,
+            },
+            "kot": {
+                "unique_id": str(kot_number),
+                "order_type": "D",
+                "table_no": table,
+                "parent_order_id": parent_order_id or "",
+                "no_of_persons": 1,  # PLACEHOLDER — not collected from the customer today
                 "created_on": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "enable_delivery": 0,
-                "min_prep_time": 20,
                 "callback_url": callback_url,
-            }
+            },
         },
-        "OrderItem": {"details": order_items},
-        "Tax": {
-            "details": [
-                {
-                    "id": "",
-                    "title": "GST",
-                    "type": "P",
-                    "price": "5",
-                    "tax": str(gst),
-                    "restaurant_liable_amt": str(gst),
-                }
-            ]
-        },
-        "Discount": {"details": []},
+        "kot_items": kot_items,
     }
 
 
-def push_kot_to_petpooja(kot_id, client_order_id, order_payload):
+def push_kot_to_petpooja(kot_id, table_id, table, customer_info, kot_number, table_cart):
     """
-    Fire-and-record call to PetPooja after the local KOT is already committed.
-    Never raises — customer flow must not break if PetPooja is unreachable;
-    push_status/push_error are stored so staff can be alerted instead.
+    Fire-and-record call to PetPooja's save_order (Dine-In flow) after the
+    local KOT is already committed. Never raises — customer flow must not
+    break if PetPooja is unreachable; push_status/push_error are stored so
+    staff can be alerted instead.
 
-    client_order_id is always saved (even on failure/pending) so the
-    /petpooja/callback webhook can match a later status update back to this
-    KOT once the order is eventually retried/accepted.
+    Takeaway orders ("TK..." tokens) are NOT pushed — the confirmed Dine-In
+    API is table-based only; takeaway integration needs separate
+    confirmation from PetPooja before wiring it up.
     """
-    if not petpooja_client.is_configured():
+    is_takeaway = table.upper().startswith("TK")
+
+    if is_takeaway:
+        push_status, petpooja_order_id, push_error = (
+            "PENDING", None, "Takeaway push not yet confirmed with PetPooja — dine-in only for now"
+        )
+    elif not petpooja_client.is_configured():
         push_status, petpooja_order_id, push_error = "PENDING", None, "PetPooja credentials not configured yet"
     else:
+        with get_db_connection() as conn:
+            parent_row = conn.execute(
+                "SELECT parent_order_id FROM tables WHERE id = ?", (table_id,)
+            ).fetchone()
+        existing_parent_order_id = parent_row["parent_order_id"] if parent_row else None
+
+        kot_payload = build_dinein_kot_payload(
+            table, customer_info, kot_number, table_cart, existing_parent_order_id
+        )
+
         try:
-            response = petpooja_client.push_order(order_payload)
-            petpooja_order_id = str(response.get("orderID", ""))
+            response = petpooja_client.save_kot(kot_payload)
+            petpooja_order_id = str(response.get("order_id", ""))  # PLACEHOLDER field name
             push_status, push_error = "SENT", None
+
+            if not existing_parent_order_id and petpooja_order_id:
+                with get_db_connection() as conn:
+                    conn.execute(
+                        "UPDATE tables SET parent_order_id = ? WHERE id = ?",
+                        (petpooja_order_id, table_id)
+                    )
+                    conn.commit()
         except PetPoojaError as exc:
             push_status, petpooja_order_id, push_error = "FAILED", None, str(exc)
 
     with get_db_connection() as conn:
         conn.execute(
-            "UPDATE kots SET petpooja_order_id = ?, client_order_id = ?, push_status = ?, push_error = ? WHERE id = ?",
-            (petpooja_order_id, client_order_id, push_status, push_error, kot_id)
+            "UPDATE kots SET petpooja_order_id = ?, push_status = ?, push_error = ? WHERE id = ?",
+            (petpooja_order_id, push_status, push_error, kot_id)
         )
         conn.commit()
 
@@ -1512,11 +1507,9 @@ def placeorder():
     table_gst = round(table_food_total * 0.05, 2)
     table_total_with_gst = round(table_food_total + table_gst, 2)
 
-    client_order_id = f"KOT{next_kot_number}"
-    order_payload = build_petpooja_order_payload(
-        table, customer_info, kot_type, client_order_id, table_cart, total
+    push_status = push_kot_to_petpooja(
+        kot_id, table_id, table, customer_info, next_kot_number, table_cart
     )
-    push_status = push_kot_to_petpooja(kot_id, client_order_id, order_payload)
 
     return render_template(
         "order_success.html",
@@ -1630,17 +1623,57 @@ def takeaway_start():
     return redirect(f"/menu?table={token}")
 
 
-@app.route("/petpooja/callback", methods=["POST"])
-def petpooja_callback():
-    """
-    Webhook PetPooja calls to report order status changes (per the real
-    Save Order API's "callback_url" field). This endpoint's URL is what we
-    send as callback_url on every order — must be the public PUBLIC_BASE_URL,
-    not localhost, once real credentials are in use.
-    """
+@app.route("/petpooja/callback/add", methods=["POST"])
+def petpooja_callback_add():
+    """KOT Added from POS — confirms PetPooja's mapping of our order; per the
+    PDF we should respond with our own order_id so PetPooja can echo it back."""
     payload = request.get_json(silent=True) or {}
-    result, status_code = handle_petpooja_callback(payload)
-    return jsonify(result), status_code
+    order_id = _callback_value(payload, ["order_id", "parent_order_id"])
+    return jsonify({"status": "ok", "order_id": order_id})
+
+
+@app.route("/petpooja/callback/confirm", methods=["POST"])
+def petpooja_callback_confirm():
+    payload = request.get_json(silent=True) or {}
+    return jsonify(handle_petpooja_callback_confirm(payload))
+
+
+@app.route("/petpooja/callback/reject", methods=["POST"])
+def petpooja_callback_reject():
+    payload = request.get_json(silent=True) or {}
+    return jsonify(handle_petpooja_callback_reject(payload))
+
+
+@app.route("/petpooja/callback/cancel", methods=["POST"])
+def petpooja_callback_cancel():
+    payload = request.get_json(silent=True) or {}
+    return jsonify(handle_petpooja_callback_cancel(payload))
+
+
+@app.route("/petpooja/callback/edit", methods=["POST"])
+def petpooja_callback_edit():
+    """KOT Edited from POS — logged for now; we don't change local totals
+    since the manager edits items directly in POS, not in our app."""
+    payload = request.get_json(silent=True) or {}
+    print(f"[petpooja-callback] KOT edited in POS: {payload}")
+    return jsonify({"status": "ok"})
+
+
+@app.route("/petpooja/callback/bill", methods=["POST"])
+def petpooja_callback_bill():
+    """Send Bill — POS's final compiled bill (all KOTs for the table) once
+    the manager prints it. We just log it for now; our own bill screen
+    keeps showing our locally-tracked totals until this is wired up to
+    replace them."""
+    payload = request.get_json(silent=True) or {}
+    print(f"[petpooja-callback] bill received: {payload}")
+    return jsonify({"status": "ok"})
+
+
+@app.route("/petpooja/callback/close", methods=["POST"])
+def petpooja_callback_close():
+    payload = request.get_json(silent=True) or {}
+    return jsonify(handle_petpooja_callback_close(payload))
 
 
 @app.route("/petpooja/push-menu", methods=["POST"])
@@ -1678,10 +1711,10 @@ def petpooja_push_menu():
 @require_admin_token
 def admin_settle_table():
     """
-    Manual fallback for staff to mark a table fully settled/paid, since
-    PetPooja's documented API has no "bill paid" webhook/field — only
-    kitchen-progress statuses. Use this until PetPooja confirms how (or
-    whether) a payment signal can be delivered to third-party apps.
+    Manual safety-net for staff to force-clear a table — the primary signal
+    is now the /petpooja/callback/close webhook (confirmed to fire even on
+    fully-manual POS settlement). Keep this as a fallback in case a callback
+    is missed/delayed.
     """
     table = (request.form.get("table") or request.args.get("table") or "").strip()
 
