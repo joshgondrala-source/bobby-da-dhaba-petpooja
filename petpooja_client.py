@@ -16,9 +16,12 @@ kitchen-progress states. The dedicated Dine-In API below solves both:
     from us — this is our real "clear the table" signal. We never poll and
     never call request_bill/bill_settlement ourselves.
 
-Exact field names below come from PetPooja's "Generic Dine-in API (New
-Flow)" PDF. Sandbox base URL/credentials are pending (gated on confirming
-the ₹4,500+GST/outlet/year integration fee) — until the PETPOOJA_* env vars
+Exact field names below come from PetPooja's full "DineIn Orders API" reference
+doc (received Dec 2026 along with real sandbox credentials for RID 336224 /
+outlet r7fxtukghi). `parent_order_id` is a THIRD-PARTY-generated session id —
+confirmed by that doc ("Third-party identifier representing the complete
+dine-in session") — so we invent it ourselves (see app.push_kot_to_petpooja())
+rather than reusing anything PetPooja returns. Until the PETPOOJA_* env vars
 below are set, is_configured() returns False and orders are simply recorded
 as PENDING locally instead of calling out.
 """
@@ -55,21 +58,27 @@ class PetPoojaClient:
         return bool(self.app_key and self.app_secret and self.access_token and self.rest_id and self.outlet_id)
 
     def _auth_headers(self):
-        # PLACEHOLDER — exact auth mechanism (headers vs body fields) wasn't
-        # in the PDF excerpt we have; sandbox credentials will confirm this.
+        # Confirmed empirically against the sandbox (Dec 2026): save_order
+        # accepts requests with no auth fields at all (outlet_id alone
+        # identified the restaurant) and also accepted these headers
+        # unchanged. The menu-fetch endpoint (thirdparty_fetch_dinein_menu)
+        # confirmed requires these exact hyphenated field names, but in the
+        # JSON body rather than headers. Sending them as headers here too is
+        # a safe default for save_order until/unless PetPooja says otherwise.
         return {
-            "app_key": self.app_key,
-            "app_secret": self.app_secret,
-            "access_token": self.access_token,
+            "app-key": self.app_key,
+            "app-secret": self.app_secret,
+            "access-token": self.access_token,
         }
 
     def save_kot(self, kot_payload, timeout=15):
         """
         Pushes one ordering round (KOT) for a table to PetPooja via save_order.
-        `kot_payload` must already be built by app.build_dinein_kot_payload().
-        Returns the raw JSON response, expected to include at least
-        `order_id` (becomes this table's parent_order_id if it's the first
-        KOT of the session) and `acceptance_mode` ("AUTO" or "MANUAL").
+        `kot_payload` must already be built by app.build_dinein_kot_payload(),
+        which already includes our self-generated parent_order_id. Returns
+        the raw JSON response, expected to include PetPooja's own
+        `order_id` for this KOT (informational — not reused as our
+        parent_order_id) and `acceptance_mode` ("AUTO" or "MANUAL").
         """
         if not self.is_configured():
             raise PetPoojaError(

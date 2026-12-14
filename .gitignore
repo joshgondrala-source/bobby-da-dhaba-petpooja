@@ -4,3 +4,5 @@ venv/
 .env
 qr_card.png
 *.db
+petpooja_dinein_doc.txt
+sandbox_*.json

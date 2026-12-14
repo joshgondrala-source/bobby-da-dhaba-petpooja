@@ -49,16 +49,43 @@ when the manager settles a bill entirely manually in POS**, with no
   credentials.
 
 ## Known placeholders (confirm with PetPooja before go-live)
-- Exact auth mechanism for `save_order` (headers vs body fields) —
-  `petpooja_client._auth_headers()` is marked `# PLACEHOLDER`.
+- ~~Exact auth mechanism for `save_order`~~ — **CONFIRMED Dec 2026** against
+  the real sandbox: `save_order` succeeded both with no auth fields at all
+  and with `app-key`/`app-secret`/`access-token` headers — `outlet_id` alone
+  identifies the restaurant. We keep sending the headers as a safe default.
+  The separate `thirdparty_fetch_dinein_menu` endpoint confirmed it needs
+  these same 3 fields **in the JSON body** (plus `restID`), not headers.
+- ~~Who generates `parent_order_id`~~ — **CONFIRMED**: it's a **third-party
+  (our) generated id** representing the whole dine-in session, not something
+  PetPooja returns to reuse. We generate one UUID-based id per table session
+  (`push_kot_to_petpooja()` in `app.py`) the first time a table places an
+  order, store it in `tables.parent_order_id`, and resend the same value on
+  every later KOT for that table until `/close` clears it.
 - Exact callback payload field names — `_callback_value()` in `app.py`
   defensively tries a couple of common key variants per field; update once
-  real sandbox payloads are seen.
+  real sandbox callbacks are seen (we've only confirmed `save_order`'s own
+  response shape so far, not the callback payloads — those require the POS
+  terminal to be paired, see "Sandbox POS pairing" below).
 - Per-item `id` in `kot_items` — needs PetPooja's real item ids mapped to
-  our menu, same idea as `category_map.json` for menu categories.
+  our menu, same idea as `category_map.json` for menu categories. The
+  sandbox's `thirdparty_fetch_dinein_menu` endpoint returned areas/tables
+  but no actual item catalog for our demo outlet yet — likely populated
+  once a real menu is pushed via `/petpooja/push-menu`.
 - Whether the restaurant's PetPooja POS terminal is Windows-based (PetPooja
   stated this as a requirement for Dine-In APIs) — confirm before relying
   on this flow in production.
+
+## Sandbox POS pairing (required before orders actually register)
+A live `save_order` test call against the sandbox returns `success: true`
+but `order_id: null` — this is expected until the sandbox POS terminal is
+paired to our outlet. Per PetPooja's setup email:
+1. Install the PetPooja PoS app from the link they sent
+   (`Petpooja Setup 128.0.1.exe`), log in with the given username/password.
+2. A pairing code appears on screen — send that code back to Ajaysinh so
+   PetPooja can map it to outlet `r7fxtukghi` / RID 336224.
+3. Only after pairing will `save_order` return a real `order_id`, and will
+   the `/add`, `/confirm`, `/bill`, `/close`, etc. callbacks actually fire —
+   test those against our callback routes only after this step.
 
 ## Environment variables to set
 ```
@@ -75,8 +102,8 @@ PETPOOJA_PLATFORM_NAME=Bobby Da Dhaba QR Ordering
 # appends /add, /confirm, /reject, /cancel, /edit, /bill, /close to this.
 PUBLIC_BASE_URL=https://your-app.azurewebsites.net
 
-# Only set this once PetPooja shares the production save_order URL;
-# otherwise the client falls back to their documented sandbox URL.
+# Sandbox: https://ordgendineincb.petpooja.com/save_order (default below).
+# Only override once PetPooja shares a different production URL.
 # PETPOOJA_SAVE_ORDER_URL=
 ```
 

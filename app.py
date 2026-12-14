@@ -2,6 +2,7 @@ from flask import Flask, render_template, request, session, redirect, abort, jso
 from datetime import datetime
 from functools import wraps
 import os
+import uuid
 import psycopg2
 import psycopg2.extras
 from urllib.parse import parse_qs, urlparse
@@ -1361,28 +1362,36 @@ def push_kot_to_petpooja(kot_id, table_id, table, customer_info, kot_number, tab
     elif not petpooja_client.is_configured():
         push_status, petpooja_order_id, push_error = "PENDING", None, "PetPooja credentials not configured yet"
     else:
+        # parent_order_id is a THIRD-PARTY-generated session id (confirmed by
+        # PetPooja's Dine-In API doc: "Third-party identifier representing
+        # the complete dine-in session") — WE invent it once per table
+        # session and resend it on every KOT, PetPooja does not return one
+        # for us to reuse. Generate it now, before the first save_order call,
+        # so even a failed/pending first KOT doesn't leave the session
+        # without an id for the next KOT to share.
         with get_db_connection() as conn:
             parent_row = conn.execute(
                 "SELECT parent_order_id FROM tables WHERE id = ?", (table_id,)
             ).fetchone()
-        existing_parent_order_id = parent_row["parent_order_id"] if parent_row else None
+        parent_order_id = parent_row["parent_order_id"] if parent_row else None
+
+        if not parent_order_id:
+            parent_order_id = f"BDD-{table_id}-{uuid.uuid4().hex[:12]}"
+            with get_db_connection() as conn:
+                conn.execute(
+                    "UPDATE tables SET parent_order_id = ? WHERE id = ?",
+                    (parent_order_id, table_id)
+                )
+                conn.commit()
 
         kot_payload = build_dinein_kot_payload(
-            table, customer_info, kot_number, table_cart, existing_parent_order_id
+            table, customer_info, kot_number, table_cart, parent_order_id
         )
 
         try:
             response = petpooja_client.save_kot(kot_payload)
-            petpooja_order_id = str(response.get("order_id", ""))  # PLACEHOLDER field name
+            petpooja_order_id = str(response.get("order_id") or "")
             push_status, push_error = "SENT", None
-
-            if not existing_parent_order_id and petpooja_order_id:
-                with get_db_connection() as conn:
-                    conn.execute(
-                        "UPDATE tables SET parent_order_id = ? WHERE id = ?",
-                        (petpooja_order_id, table_id)
-                    )
-                    conn.commit()
         except PetPoojaError as exc:
             push_status, petpooja_order_id, push_error = "FAILED", None, str(exc)
 
