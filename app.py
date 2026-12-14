@@ -418,6 +418,46 @@ def get_table_customer_info(table_id):
     return {"name": row["customer_name"], "phone": row["customer_phone"]}
 
 
+def is_table_occupied_by_other(table_id, table_key):
+    """
+    True when this table is already OCCUPIED by a DIFFERENT guest's session
+    than the one making the current request. We identify "this guest's own
+    session" via the `table` value stored in their browser's session cookie
+    (set the moment they first claimed this table) — so the original party
+    can keep using their own table freely, while a different device trying
+    to claim an already-occupied table gets blocked and told to check with
+    the manager, instead of silently overwriting the current guest's name/
+    phone/cart.
+    """
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT status FROM tables WHERE id = ?", (table_id,)
+        ).fetchone()
+
+    is_occupied = bool(row) and row["status"] == "OCCUPIED"
+    is_same_browser_session = session.get("table") == table_key
+
+    return is_occupied and not is_same_browser_session
+
+
+def mark_table_occupied(table_id):
+    """Claims a table for the current guest the moment they enter their
+    table number/name/phone — before any order is even placed — so a
+    second device can't also claim the same physical table in the gap
+    before the first KOT is pushed to PetPooja."""
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            UPDATE tables
+            SET status = 'OCCUPIED',
+                occupied_since = COALESCE(occupied_since, TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+            WHERE id = ?
+            """,
+            (table_id,)
+        )
+        conn.commit()
+
+
 def save_table_customer_info(table_id, name, phone):
     with get_db_connection() as conn:
         conn.execute(
@@ -1050,6 +1090,16 @@ def dinein_start():
         )
 
     table_id = get_or_create_table_id(table)
+
+    if is_table_occupied_by_other(table_id, table):
+        return render_template(
+            "dinein.html",
+            error=f"Table {table} is currently occupied by another guest. Please check with the manager at the counter.",
+            table="", name=name, phone=phone
+        )
+
+    session["table"] = table
+    mark_table_occupied(table_id)
     save_table_customer_info(table_id, name, phone)
 
     return redirect(f"/menu?table={table}")
@@ -1077,6 +1127,16 @@ def customerinfo_submit():
         )
 
     table_id = get_or_create_table_id(table)
+
+    if is_table_occupied_by_other(table_id, table):
+        return render_template(
+            "customerinfo.html",
+            table=table, next_url=next_url,
+            error=f"Table {table} is currently occupied by another guest. Please check with the manager at the counter."
+        )
+
+    session["table"] = table
+    mark_table_occupied(table_id)
     save_table_customer_info(table_id, name, phone)
 
     return redirect(next_url)
